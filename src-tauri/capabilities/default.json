@@ -27,7 +27,8 @@
         { "path": "$APPDATA/**" },
         { "path": "$DESKTOP/**" },
         { "path": "$DOCUMENT/**" },
-        { "path": "$HOME/**" }
+        { "path": "$HOME/**" },
+        { "path": "**" }
       ]
     },
     "store:default",

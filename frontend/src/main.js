@@ -77,6 +77,10 @@ let exportModalPromise = null;
 let scheduledPreviewTimeout = 0;
 let scheduledPreviewIdle = 0;
 let scheduledPreviewState = null;
+let fileOpenListenerReady = false;
+let fileOpenQueue = [];
+let fileOpenInFlight = null;
+let latestFileOpenRequestId = 0;
 
 const canUseIdleCallback = typeof window.requestIdleCallback === "function";
 const cancelIdleCallbackCompat = (id) => {
@@ -179,6 +183,20 @@ async function loadInstalledFonts() {
     availableDisplayFonts = [];
   }
   renderDisplayFontOptions();
+}
+
+async function drainPendingFileQueueFromBackend() {
+  while (true) {
+    let filePath = null;
+    try {
+      filePath = await invoke("take_pending_file");
+    } catch (err) {
+      console.error("take_pending_file failed:", err);
+      return;
+    }
+    if (!filePath) return;
+    fileOpenQueue.push(filePath);
+  }
 }
 
 function syncSettingsControls() {
@@ -1882,7 +1900,7 @@ divider.addEventListener("mousedown", (e) => {
     localStorage.setItem(SPLIT_RATIO_KEY, String(splitRatio));
     scheduleDeferredSync();
   };
-  document.addEventListener("mousemove", onMouseMove);
+document.addEventListener("mousemove", onMouseMove);
   document.addEventListener("mouseup", onMouseUp);
 });
 
@@ -1899,8 +1917,12 @@ export function setEditorValue(text) {
 
 // --- Open file from path (file association / single-instance) ---
 async function openFileFromPath(filePath) {
+  const requestId = ++latestFileOpenRequestId;
   try {
     const text = await readTextFile(filePath);
+    if (requestId !== latestFileOpenRequestId) return false;
+    await stopWatching();
+    if (requestId !== latestFileOpenRequestId) return false;
     editor.value = text;
     state.currentPath = filePath;
     state.lastSavedAt = Date.now();
@@ -1910,22 +1932,40 @@ async function openFileFromPath(filePath) {
     setStatus(t("status.opened", filePath.split(/[\\/]/).pop()));
     addToRecentFiles(filePath);
     await startWatching(filePath);
+    return true;
   } catch (err) {
+    if (requestId !== latestFileOpenRequestId) return false;
     console.error("Failed to open file from path:", err);
     setStatus(t("status.openFailed"));
+    return false;
   }
 }
 
-// --- Listen for file-open events from backend (single-instance) ---
-listen("file-open", async (event) => {
-  if (!await confirmDiscard("open")) return;
-  openFileFromPath(event.payload);
-});
+async function processQueuedFileOpens() {
+  if (fileOpenInFlight) return fileOpenInFlight;
+
+  fileOpenInFlight = (async () => {
+    while (fileOpenListenerReady && fileOpenQueue.length > 0) {
+      const nextPath = fileOpenQueue.shift();
+      if (!nextPath) continue;
+      if (!await confirmDiscard("open")) {
+        fileOpenQueue.length = 0;
+        return;
+      }
+      await openFileFromPath(nextPath);
+    }
+  })();
+
+  try {
+    await fileOpenInFlight;
+  } finally {
+    fileOpenInFlight = null;
+  }
+}
 
 // --- Startup: restore snapshot if available ---
 async function init() {
   applySettings(appSettings, { persist: false });
-  await loadInstalledFonts();
   applyTranslations();
   updateEditorFooter();
   renderHelp();
@@ -1998,23 +2038,24 @@ async function init() {
     }
   });
 
-  // Check if launched with a file argument (file association / drag-drop)
-  try {
-    const initialFile = await invoke("get_initial_file");
-    if (initialFile) {
-      // Signal backend that frontend is ready before opening the file,
-      // so subsequent file-open events (e.g. macOS Opened) are emitted.
-      invoke("mark_ready").catch(() => {});
-      await openFileFromPath(initialFile);
-      return;
-    }
-  } catch (err) {
-    console.error("get_initial_file failed:", err);
+  await listen("file-open", async (event) => {
+    fileOpenQueue.push(event.payload);
+    if (!fileOpenListenerReady) return;
+    await processQueuedFileOpens();
+  });
+
+  await drainPendingFileQueueFromBackend();
+  await invoke("mark_ready").catch((err) => {
+    console.error("mark_ready failed:", err);
+  });
+  await drainPendingFileQueueFromBackend();
+
+  if (fileOpenQueue.length > 0) {
+    fileOpenListenerReady = true;
+    await processQueuedFileOpens();
+    void loadInstalledFonts();
+    return;
   }
-
-  // No initial file — mark ready so macOS file-open events are forwarded
-  invoke("mark_ready").catch(() => {});
-
   try {
     const restored = await checkRestore();
     if (restored) {
@@ -2025,6 +2066,10 @@ async function init() {
       setUnknownDirtyValue();
       setStatus(t("status.restored"));
       if (restored.currentPath) await startWatching(restored.currentPath);
+      fileOpenListenerReady = true;
+      await drainPendingFileQueueFromBackend();
+      await processQueuedFileOpens();
+      void loadInstalledFonts();
       return;
     }
   } catch (err) {
@@ -2033,6 +2078,10 @@ async function init() {
   updatePreview();
   resetEditorHistory();
   setCleanValue(editor.value);
+  fileOpenListenerReady = true;
+  await drainPendingFileQueueFromBackend();
+  await processQueuedFileOpens();
+  void loadInstalledFonts();
 }
 
 init();

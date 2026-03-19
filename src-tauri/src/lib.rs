@@ -1,8 +1,15 @@
-use std::{process::Command, sync::Mutex};
-use tauri::{Emitter, Manager};
-use pulldown_cmark::{html, Options, Parser};
+use std::{collections::VecDeque, process::Command, sync::Mutex};
 
-struct InitialFile(Mutex<Option<String>>);
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+use pulldown_cmark::{html, Options, Parser};
+use tauri::{Emitter, Manager};
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+struct PendingFiles(Mutex<VecDeque<String>>);
 struct AppReady(std::sync::atomic::AtomicBool);
 
 fn is_markdown_file(path: &str) -> bool {
@@ -13,13 +20,13 @@ fn is_markdown_file(path: &str) -> bool {
 fn find_md_arg(args: &[String]) -> Option<String> {
     args.iter()
         .skip(1)
-        .find(|a| is_markdown_file(a))
+        .find(|arg| is_markdown_file(arg))
         .cloned()
 }
 
 #[tauri::command]
-fn get_initial_file(state: tauri::State<'_, InitialFile>) -> Option<String> {
-    state.0.lock().unwrap().take()
+fn take_pending_file(state: tauri::State<'_, PendingFiles>) -> Option<String> {
+    state.0.lock().unwrap().pop_front()
 }
 
 #[tauri::command]
@@ -45,13 +52,17 @@ fn render_markdown(markdown: String) -> String {
 fn get_installed_fonts() -> Result<Vec<String>, String> {
     #[cfg(target_os = "windows")]
     {
-        let output = Command::new("powershell.exe")
+        let mut command = Command::new("powershell.exe");
+        command
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
                 "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Drawing; [System.Drawing.Text.InstalledFontCollection]::new().Families | ForEach-Object { $_.Name } | Sort-Object -Unique",
             ])
+            .creation_flags(CREATE_NO_WINDOW);
+
+        let output = command
             .output()
             .map_err(|err| format!("failed to enumerate fonts: {err}"))?;
 
@@ -97,27 +108,51 @@ fn get_installed_fonts() -> Result<Vec<String>, String> {
     }
 }
 
+fn push_pending_file(app: &tauri::AppHandle, path: String) {
+    let state = app.state::<PendingFiles>();
+    state.0.lock().unwrap().push_back(path);
+}
+
+fn is_app_ready(app: &tauri::AppHandle) -> bool {
+    app.state::<AppReady>()
+        .0
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn focus_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn queue_or_emit_file_open(app: &tauri::AppHandle, path: String) {
+    if is_app_ready(app) {
+        let _ = app.emit("file-open", path);
+    } else {
+        push_pending_file(app, path);
+    }
+    focus_main_window(app);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if let Some(path) = find_md_arg(&argv) {
-                let _ = app.emit("file-open", path);
-            }
-            // Focus existing window
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.set_focus();
+                queue_or_emit_file_open(app, path);
+            } else {
+                focus_main_window(app);
             }
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_opener::init())
-        .manage(InitialFile(Mutex::new(None)))
+        .manage(PendingFiles(Mutex::new(VecDeque::new())))
         .manage(AppReady(std::sync::atomic::AtomicBool::new(false)))
         .invoke_handler(tauri::generate_handler![
-            get_initial_file,
+            take_pending_file,
             mark_ready,
             render_markdown,
             get_installed_fonts
@@ -125,37 +160,19 @@ pub fn run() {
         .setup(|app| {
             let args: Vec<String> = std::env::args().collect();
             if let Some(path) = find_md_arg(&args) {
-                // Store for frontend to pick up via get_initial_file command
-                let state = app.state::<InitialFile>();
-                *state.0.lock().unwrap() = Some(path);
+                push_pending_file(app.handle(), path);
             }
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| {
-            // macOS: handle file-open via Finder / "Open With" after app is ready
             if let tauri::RunEvent::Opened { urls } = event {
                 for url in urls {
                     if let Ok(path) = url.to_file_path() {
                         let path_str = path.to_string_lossy().to_string();
                         if is_markdown_file(&path_str) {
-                            let ready = app
-                                .state::<AppReady>()
-                                .0
-                                .load(std::sync::atomic::Ordering::Acquire);
-                            if ready {
-                                let _ = app.emit("file-open", &path_str);
-                                // Focus window
-                                if let Some(w) = app.get_webview_window("main") {
-                                    let _ = w.unminimize();
-                                    let _ = w.set_focus();
-                                }
-                            } else {
-                                // App not ready yet — store for get_initial_file()
-                                let state = app.state::<InitialFile>();
-                                *state.0.lock().unwrap() = Some(path_str);
-                            }
+                            queue_or_emit_file_open(app, path_str);
                         }
                     }
                 }
