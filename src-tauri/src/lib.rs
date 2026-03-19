@@ -137,7 +137,7 @@ fn queue_or_emit_file_open(app: &tauri::AppHandle, path: String) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if let Some(path) = find_md_arg(&argv) {
                 queue_or_emit_file_open(app, path);
@@ -163,19 +163,31 @@ pub fn run() {
                 push_pending_file(app.handle(), path);
             }
             Ok(())
-        })
-        .build(tauri::generate_context!())
-        .expect("error while running tauri application")
-        .run(|app, event| {
-            if let tauri::RunEvent::Opened { urls } = event {
-                for url in urls {
-                    if let Ok(path) = url.to_file_path() {
-                        let path_str = path.to_string_lossy().to_string();
-                        if is_markdown_file(&path_str) {
-                            queue_or_emit_file_open(app, path_str);
+        });
+
+    #[cfg(target_os = "macos")]
+    {
+        builder
+            .build(tauri::generate_context!())
+            .expect("error while running tauri application")
+            .run(|app, event| {
+                if let tauri::RunEvent::Opened { urls } = event {
+                    for url in urls {
+                        if let Ok(path) = url.to_file_path() {
+                            let path_str = path.to_string_lossy().to_string();
+                            if is_markdown_file(&path_str) {
+                                queue_or_emit_file_open(app, path_str);
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder
+            .run(tauri::generate_context!())
+            .expect("error while running tauri application");
+    }
 }
