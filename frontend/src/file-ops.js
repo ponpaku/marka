@@ -9,14 +9,23 @@ function fileFilters() {
   ];
 }
 
-export async function actionOpen() {
+export async function pickOpenPath() {
   const selected = await open({
     multiple: false,
     filters: fileFilters(),
   });
-  if (!selected) return null;
-  const text = await readTextFile(selected);
-  return { path: selected, text };
+  return selected || null;
+}
+
+export async function readDocumentText(path) {
+  return await readTextFile(path);
+}
+
+export async function actionOpen() {
+  const path = await pickOpenPath();
+  if (!path) return null;
+  const text = await readDocumentText(path);
+  return { path, text };
 }
 
 function stripInlineMarkdown(text) {

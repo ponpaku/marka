@@ -1,6 +1,6 @@
 import morphdom from "morphdom";
 import "./style.css";
-import { actionOpen, actionSave, actionPickSaveAsPath } from "./file-ops.js";
+import { pickOpenPath, readDocumentText, actionSave, actionPickSaveAsPath } from "./file-ops.js";
 import { scheduleSave, cancelScheduledSave, clearSnapshot, checkRestore } from "./autosave.js";
 import { t, applyTranslations, renderHelp, getLang, getCodeMirrorPhrases, setLang } from "./i18n.js";
 import { loadSavedStyle, initPreviewStylePanel, refreshPreviewStylePanel } from "./preview-style.js";
@@ -81,6 +81,9 @@ let fileOpenListenerReady = false;
 let fileOpenQueue = [];
 let fileOpenInFlight = null;
 let latestFileOpenRequestId = 0;
+let activeFileSwitchCount = 0;
+let latestExternalChangeRequestId = 0;
+let externalChangeInFlight = Promise.resolve();
 
 const canUseIdleCallback = typeof window.requestIdleCallback === "function";
 const cancelIdleCallbackCompat = (id) => {
@@ -1523,18 +1526,10 @@ function updateTitle() {
 
 async function handleOpen() {
   try {
-    const result = await actionOpen();
-    if (!result) return;
+    const selectedPath = await pickOpenPath();
+    if (!selectedPath) return;
     if (!await confirmDiscard("open")) return;
-    state.currentPath = result.path;
-    state.lastSavedAt = Date.now();
-    editor.value = result.text;
-    updatePreview();
-    resetEditorHistory();
-    setCleanValue(result.text);
-    setStatus(t("status.opened", result.path.split(/[\\/]/).pop()));
-    addToRecentFiles(result.path);
-    await startWatching(result.path);
+    await openFileFromPath(selectedPath);
   } catch (err) {
     console.error("Open failed:", err);
     setStatus(t("status.openFailed"));
@@ -1918,10 +1913,12 @@ export function setEditorValue(text) {
 // --- Open file from path (file association / single-instance) ---
 async function openFileFromPath(filePath) {
   const requestId = ++latestFileOpenRequestId;
+  const previousPath = state.currentPath;
+  latestExternalChangeRequestId += 1;
+  activeFileSwitchCount += 1;
   try {
-    const text = await readTextFile(filePath);
-    if (requestId !== latestFileOpenRequestId) return false;
     await stopWatching();
+    const text = await readDocumentText(filePath);
     if (requestId !== latestFileOpenRequestId) return false;
     editor.value = text;
     state.currentPath = filePath;
@@ -1936,8 +1933,13 @@ async function openFileFromPath(filePath) {
   } catch (err) {
     if (requestId !== latestFileOpenRequestId) return false;
     console.error("Failed to open file from path:", err);
+    if (previousPath && state.currentPath === previousPath) {
+      await startWatching(previousPath);
+    }
     setStatus(t("status.openFailed"));
     return false;
+  } finally {
+    activeFileSwitchCount = Math.max(0, activeFileSwitchCount - 1);
   }
 }
 
@@ -2004,38 +2006,52 @@ async function init() {
   applyTheme(savedTheme);
 
   // External file change handler
-  setExternalChangeHandler(async (filePath) => {
-    try {
-      const text = await readTextFile(filePath);
-      if (filePath !== state.currentPath) return;
-      if (!state.dirty) {
-        // No unsaved changes — silently reload
-        editor.value = text;
-        updatePreview();
-        resetEditorHistory();
-        setCleanValue(text);
-        setStatus(t("status.reloaded"));
-      } else {
-        // Unsaved changes — ask user
-        const reload = await ask(t("conflict.message"), {
-          title: t("conflict.title"),
-          kind: "warning",
-          okLabel: t("conflict.reload"),
-          cancelLabel: t("conflict.keep"),
-        });
+  setExternalChangeHandler((filePath) => {
+    const requestId = ++latestExternalChangeRequestId;
+    externalChangeInFlight = externalChangeInFlight
+      .catch(() => {})
+      .then(async () => {
+        if (requestId !== latestExternalChangeRequestId) return;
+        if (activeFileSwitchCount > 0) return;
         if (filePath !== state.currentPath) return;
-        if (reload) {
+
+        try {
+          const text = await readTextFile(filePath);
+          if (requestId !== latestExternalChangeRequestId) return;
+          if (activeFileSwitchCount > 0) return;
+          if (filePath !== state.currentPath) return;
+
+          if (!state.dirty) {
+            editor.value = text;
+            updatePreview();
+            resetEditorHistory();
+            setCleanValue(text);
+            setStatus(t("status.reloaded"));
+            return;
+          }
+
+          const reload = await ask(t("conflict.message"), {
+            title: t("conflict.title"),
+            kind: "warning",
+            okLabel: t("conflict.reload"),
+            cancelLabel: t("conflict.keep"),
+          });
+          if (requestId !== latestExternalChangeRequestId) return;
+          if (activeFileSwitchCount > 0) return;
+          if (filePath !== state.currentPath) return;
+          if (!reload) return;
+
           editor.value = text;
           updatePreview();
           resetEditorHistory();
           setCleanValue(text);
           await clearSnapshot();
           setStatus(t("status.reloaded"));
+        } catch (err) {
+          if (requestId !== latestExternalChangeRequestId) return;
+          console.error("External change reload failed:", err);
         }
-      }
-    } catch (err) {
-      console.error("External change reload failed:", err);
-    }
+      });
   });
 
   await listen("file-open", async (event) => {
