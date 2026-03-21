@@ -7,6 +7,7 @@ import {
 import { appDataDir, join } from "@tauri-apps/api/path";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { t } from "./i18n.js";
+import { queueDialog } from "./dialog-queue.js";
 
 const AUTOSAVE_DIR = "autosave";
 const AUTOSAVE_FILE = "snapshot.md~";
@@ -90,7 +91,7 @@ export async function checkRestore() {
       // ignore meta parse errors
     }
 
-    const confirmed = await ask(
+    const confirmed = await queueDialog(() => ask(
       t("restore.message"),
       {
         title: t("restore.title"),
@@ -98,7 +99,7 @@ export async function checkRestore() {
         okLabel: t("restore.ok"),
         cancelLabel: t("restore.cancel"),
       },
-    );
+    ));
 
     if (confirmed) {
       return { text, currentPath: meta.currentPath || null };

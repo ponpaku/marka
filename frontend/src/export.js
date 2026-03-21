@@ -23,6 +23,7 @@ async function ensureDocx() {
 import { writeFile, writeTextFile } from "@tauri-apps/plugin-fs";
 import { t } from "./i18n.js";
 import { resolveExportImages } from "./image-resolver.js";
+import { queueDialog } from "./dialog-queue.js";
 
 // --- Plain Text Export ---
 
@@ -361,10 +362,10 @@ function replaceExt(filePath, newExt) {
 }
 
 export async function exportDocx(md, currentPath) {
-  const path = await save({
+  const path = await queueDialog(() => save({
     defaultPath: replaceExt(currentPath, "docx"),
     filters: [{ name: t("filter.word"), extensions: ["docx"] }],
-  });
+  }));
   if (!path) return null;
 
   await ensureDocx();
@@ -375,10 +376,10 @@ export async function exportDocx(md, currentPath) {
 }
 
 export async function exportHtml(md, currentPath) {
-  const path = await save({
+  const path = await queueDialog(() => save({
     defaultPath: replaceExt(currentPath, "html"),
     filters: [{ name: t("filter.html"), extensions: ["html"] }],
-  });
+  }));
   if (!path) return null;
 
   const html = resolveExportImages(marked.parse(md), currentPath);
@@ -392,10 +393,10 @@ export async function exportHtml(md, currentPath) {
 }
 
 export async function exportTxt(md, currentPath) {
-  const path = await save({
+  const path = await queueDialog(() => save({
     defaultPath: replaceExt(currentPath, "txt"),
     filters: [{ name: t("filter.plainText"), extensions: ["txt"] }],
-  });
+  }));
   if (!path) return null;
 
   const plainText = stripMarkdown(md);

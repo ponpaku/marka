@@ -11,6 +11,7 @@ import { readTextFile } from "@tauri-apps/plugin-fs";
 import { startWatching, stopWatching, suppressNextChange, clearSuppression, setExternalChangeHandler } from "./file-watcher.js";
 import { initSidebar, updateTOC, addToRecentFiles, refreshSidebarTranslations } from "./sidebar.js";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { queueDialog } from "./dialog-queue.js";
 import { createEditorAdapter } from "./editor-adapter.js";
 import { renderPreviewWithMap } from "./preview-renderer.js";
 import { createScrollSync } from "./scroll-sync.js";
@@ -427,6 +428,20 @@ function setUnknownDirtyValue() {
   cleanValue = null;
   state.dirty = true;
   updateTitle();
+}
+
+function describeError(err) {
+  if (err instanceof Error && typeof err.message === "string" && err.message.length > 0) {
+    return err.message;
+  }
+  if (typeof err === "string" && err.length > 0) {
+    return err;
+  }
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return String(err);
+  }
 }
 
 // --- Markdown Rendering ---
@@ -1487,12 +1502,12 @@ function handleEnterKey(e) {
 // Returns true if safe to proceed (no unsaved changes, or user confirmed discard).
 async function confirmDiscard(action = "new") {
   if (!state.dirty) return true;
-  return await ask(t(`${action}.confirmMessage`), {
+  return await queueDialog(() => ask(t(`${action}.confirmMessage`), {
     title: t("new.confirmTitle"),
     kind: "warning",
     okLabel: t(`${action}.ok`),
     cancelLabel: t("new.cancel"),
-  });
+  }));
 }
 
 // --- New File ---
@@ -1532,7 +1547,7 @@ async function handleOpen() {
     await openFileFromPath(selectedPath);
   } catch (err) {
     console.error("Open failed:", err);
-    setStatus(t("status.openFailed"));
+    setStatus(t("status.fsError", describeError(err)));
   }
 }
 
@@ -1936,7 +1951,7 @@ async function openFileFromPath(filePath) {
     if (previousPath && state.currentPath === previousPath) {
       await startWatching(previousPath);
     }
-    setStatus(t("status.openFailed"));
+    setStatus(t("status.fsError", describeError(err)));
     return false;
   } finally {
     activeFileSwitchCount = Math.max(0, activeFileSwitchCount - 1);
@@ -2030,12 +2045,12 @@ async function init() {
             return;
           }
 
-          const reload = await ask(t("conflict.message"), {
+          const reload = await queueDialog(() => ask(t("conflict.message"), {
             title: t("conflict.title"),
             kind: "warning",
             okLabel: t("conflict.reload"),
             cancelLabel: t("conflict.keep"),
-          });
+          }));
           if (requestId !== latestExternalChangeRequestId) return;
           if (activeFileSwitchCount > 0) return;
           if (filePath !== state.currentPath) return;

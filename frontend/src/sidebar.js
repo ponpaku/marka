@@ -3,6 +3,7 @@ import { readDir, rename, copyFile, remove, writeTextFile, exists } from "@tauri
 import { join, dirname } from "@tauri-apps/api/path";
 import { getVersion } from "@tauri-apps/api/app";
 import { t } from "./i18n.js";
+import { queueDialog } from "./dialog-queue.js";
 
 const RECENT_KEY = "marka-recent-files";
 const SIDEBAR_VISIBLE_KEY = "marka-sidebar-visible";
@@ -854,12 +855,12 @@ async function generateCopyPath(dirPath, baseName) {
 
 async function handleDeleteFile(filePath) {
   const name = filePath.split(/[\\/]/).pop();
-  const confirmed = await ask(t("ctx.confirmDelete", name), {
+  const confirmed = await queueDialog(() => ask(t("ctx.confirmDelete", name), {
     title: t("ctx.delete"),
     kind: "warning",
     okLabel: t("ctx.delete"),
     cancelLabel: t("new.cancel"),
-  });
+  }));
   if (!confirmed) return;
   try {
     await remove(filePath);
@@ -897,12 +898,12 @@ async function handleDuplicate(filePath) {
 
 async function handleDeleteFolder(folderPath) {
   const name = folderPath.split(/[\\/]/).pop();
-  const confirmed = await ask(t("ctx.confirmDeleteFolder", name), {
+  const confirmed = await queueDialog(() => ask(t("ctx.confirmDeleteFolder", name), {
     title: t("ctx.deleteFolder"),
     kind: "warning",
     okLabel: t("ctx.deleteFolder"),
     cancelLabel: t("new.cancel"),
-  });
+  }));
   if (!confirmed) return;
   try {
     await remove(folderPath, { recursive: true });
@@ -927,12 +928,12 @@ async function handlePaste(destDir) {
   try {
     const destPath = await join(destDir, name);
     if (await exists(destPath)) {
-      const confirmed = await ask(t("ctx.confirmOverwrite", name), {
+      const confirmed = await queueDialog(() => ask(t("ctx.confirmOverwrite", name), {
         title: t("ctx.overwrite"),
         kind: "warning",
         okLabel: t("ctx.overwrite"),
         cancelLabel: t("new.cancel"),
-      });
+      }));
       if (!confirmed) return;
     }
     if (op === "cut") {
@@ -1087,12 +1088,12 @@ async function handleDropMove(srcPath, destDir, isFolder = false) {
     const name = srcPath.split(/[\\/]/).pop();
     const destPath = await join(destDir, name);
     if (await exists(destPath)) {
-      const confirmed = await ask(t("ctx.confirmOverwrite", name), {
+      const confirmed = await queueDialog(() => ask(t("ctx.confirmOverwrite", name), {
         title: t("ctx.overwrite"),
         kind: "warning",
         okLabel: t("ctx.overwrite"),
         cancelLabel: t("new.cancel"),
-      });
+      }));
       if (!confirmed) return;
     }
     await rename(srcPath, destPath);
@@ -1282,7 +1283,7 @@ function saveWorkspaceFolders(folders) {
 
 async function handleOpenWorkspace() {
   try {
-    const folder = await dialogOpen({ directory: true, multiple: false });
+    const folder = await queueDialog(() => dialogOpen({ directory: true, multiple: false }));
     if (!folder) return;
     const folders = loadWorkspaceFolders();
     if (!folders.includes(folder)) {

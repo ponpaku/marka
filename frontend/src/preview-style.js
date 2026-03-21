@@ -1,6 +1,7 @@
 import { t } from "./i18n.js";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { readTextFile, writeTextFile } from "@tauri-apps/plugin-fs";
+import { queueDialog } from "./dialog-queue.js";
 
 const STORAGE_KEY = "marka-preview-style";
 const STORAGE_PRESET_KEY = "marka-preview-preset";
@@ -194,19 +195,19 @@ function renderPanel(panel) {
   panel.querySelector("#psp-export").addEventListener("click", async () => {
     const css = cssEditor.value || presets[currentPreset] || "";
     if (!css) return;
-    const path = await save({
+    const path = await queueDialog(() => save({
       filters: [{ name: t("filter.css"), extensions: ["css"] }],
-    });
+    }));
     if (!path) return;
     await writeTextFile(path, css);
   });
 
   // Import CSS
   panel.querySelector("#psp-import").addEventListener("click", async () => {
-    const selected = await open({
+    const selected = await queueDialog(() => open({
       multiple: false,
       filters: [{ name: t("filter.css"), extensions: ["css"] }],
-    });
+    }));
     if (!selected) return;
     const css = await readTextFile(selected);
     cssEditor.value = css;
