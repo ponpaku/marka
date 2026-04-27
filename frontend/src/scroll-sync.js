@@ -103,6 +103,9 @@ function getEditorWindowY(editor, segments, window) {
   const first = segments[window.startIndex];
   const last = segments[window.endIndex];
   if (!first || !last) return null;
+  if (typeof editor.measureRange === "function") {
+    return editor.measureRange(first.from, last.to);
+  }
   const startY = editor.posToY(first.from, 1);
   const endY = editor.posToY(last.to, -1);
   if (startY == null && endY == null) return null;
@@ -116,6 +119,9 @@ function getEditorWindowY(editor, segments, window) {
 }
 
 function getEditorSegmentY(editor, segment) {
+  if (typeof editor.measureRange === "function") {
+    return editor.measureRange(segment.from, segment.to);
+  }
   const startY = editor.posToY(segment.from, 1);
   let endY = editor.posToY(segment.to, -1);
   if (startY == null && endY == null) return null;

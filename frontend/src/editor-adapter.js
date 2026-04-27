@@ -4,8 +4,65 @@ import { markdown } from "@codemirror/lang-markdown";
 import { openSearchPanel, closeSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { getCodeMirrorPhrases } from "./i18n.js";
 
+const programmaticEditAnnotation = Transaction.defineAnnotation();
+
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
+}
+
+function toScrollContainerY(view, coords) {
+  if (!coords) return null;
+  const rect = view.scrollDOM.getBoundingClientRect();
+  return coords.top - rect.top + view.scrollDOM.scrollTop;
+}
+
+function getPrimaryUserEvent(update) {
+  for (let i = update.transactions.length - 1; i >= 0; i--) {
+    const userEvent = update.transactions[i].annotation(Transaction.userEvent);
+    if (typeof userEvent === "string" && userEvent.length > 0) {
+      return userEvent;
+    }
+  }
+  return null;
+}
+
+function mapUserEventToInputType(userEvent) {
+  switch (userEvent) {
+    case "input.paste":
+      return "insertFromPaste";
+    case "input.drop":
+      return "insertFromDrop";
+    case "input.complete":
+      return "insertReplacementText";
+    case "delete.cut":
+      return "deleteByCut";
+    case "undo":
+      return "historyUndo";
+    case "redo":
+      return "historyRedo";
+    default:
+      break;
+  }
+
+  if (typeof userEvent !== "string" || userEvent.length === 0) {
+    return "unknown";
+  }
+  if (userEvent.startsWith("delete")) return "deleteContentBackward";
+  if (userEvent.startsWith("input")) return "insertText";
+  return "unknown";
+}
+
+function isUserDrivenDocChange(userEvent) {
+  return (
+    typeof userEvent === "string" &&
+    (
+      userEvent.startsWith("input") ||
+      userEvent.startsWith("delete") ||
+      userEvent === "undo" ||
+      userEvent === "redo" ||
+      userEvent === "move.drop"
+    )
+  );
 }
 
 export function createEditorAdapter(host, { onUpdate } = {}) {
@@ -44,6 +101,9 @@ export function createEditorAdapter(host, { onUpdate } = {}) {
   const domBridge = EditorView.domEventHandlers({
     keydown(event) {
       return dispatchDomEvent("keydown", event);
+    },
+    paste(event) {
+      return dispatchDomEvent("paste", event);
     },
     beforeinput(event) {
       return dispatchDomEvent("beforeinput", event);
@@ -87,7 +147,32 @@ export function createEditorAdapter(host, { onUpdate } = {}) {
         domBridge,
         EditorView.updateListener.of((update) => {
           if (typeof onUpdate === "function") {
-            onUpdate(update);
+            const userEvent = getPrimaryUserEvent(update);
+            const snapshot = update.docChanged
+              ? {
+                  value: update.state.doc.toString(),
+                  start: update.state.selection.main.from,
+                  end: update.state.selection.main.to,
+                }
+              : null;
+            onUpdate({
+              update,
+              userEvent,
+              inputType: mapUserEventToInputType(userEvent),
+              snapshot,
+              isProgrammaticDocChange: (
+                update.docChanged &&
+                update.transactions.some((tr) => tr.annotation(programmaticEditAnnotation) === true)
+              ),
+              isUserDrivenDocChange: (
+                update.docChanged &&
+                !update.transactions.some((tr) => tr.annotation(programmaticEditAnnotation) === true) &&
+                (
+                  isUserDrivenDocChange(userEvent) ||
+                  userEvent == null
+                )
+              ),
+            });
           }
         }),
       ],
@@ -129,7 +214,10 @@ export function createEditorAdapter(host, { onUpdate } = {}) {
           anchor: clamp(start, 0, docLength),
           head: clamp(end, 0, docLength),
         },
-        annotations: Transaction.addToHistory.of(false),
+        annotations: [
+          Transaction.addToHistory.of(false),
+          programmaticEditAnnotation.of(true),
+        ],
       });
     },
     replaceAll(text, { addToHistory = false, selection } = {}) {
@@ -145,16 +233,51 @@ export function createEditorAdapter(host, { onUpdate } = {}) {
           head: clamp(head, 0, nextText.length),
         },
         effects: preserveScroll,
-        annotations: Transaction.addToHistory.of(addToHistory),
+        annotations: [
+          Transaction.addToHistory.of(addToHistory),
+          programmaticEditAnnotation.of(true),
+        ],
         scrollIntoView: false,
       });
     },
     posToY(pos, side = 1) {
       const safePos = clamp(pos, 0, view.state.doc.length);
       const coords = view.coordsAtPos(safePos, side) ?? view.coordsAtPos(safePos, side === 1 ? -1 : 1);
-      if (!coords) return null;
-      const rect = view.scrollDOM.getBoundingClientRect();
-      return coords.top - rect.top + view.scrollDOM.scrollTop;
+      return toScrollContainerY(view, coords);
+    },
+    measureRange(from, to = from) {
+      const docLength = view.state.doc.length;
+      const safeFrom = clamp(from, 0, docLength);
+      const safeTo = clamp(to, safeFrom, docLength);
+      const startCoords = view.coordsAtPos(safeFrom, 1) ?? view.coordsAtPos(safeFrom, -1);
+      let endPos = safeTo;
+      while (endPos > safeFrom) {
+        const char = view.state.doc.sliceString(endPos - 1, endPos);
+        if (char !== "\n" && char !== "\r") break;
+        endPos--;
+      }
+      const measuredEndPos = endPos > safeFrom ? endPos - 1 : safeFrom;
+      const endCoords =
+        view.coordsAtPos(clamp(measuredEndPos, safeFrom, docLength), -1) ??
+        view.coordsAtPos(clamp(measuredEndPos, safeFrom, docLength), 1);
+      let start = toScrollContainerY(view, startCoords);
+      let end = endCoords ? (() => {
+        const rect = view.scrollDOM.getBoundingClientRect();
+        return endCoords.bottom - rect.top + view.scrollDOM.scrollTop;
+      })() : null;
+
+      if (start == null || end == null) {
+        const startBlock = view.lineBlockAt(safeFrom);
+        const endBlock = view.lineBlockAt(clamp(measuredEndPos, safeFrom, docLength));
+        const documentOffset = view.documentPadding.top;
+        start ??= documentOffset + startBlock.top;
+        end ??= documentOffset + endBlock.bottom;
+      }
+      return {
+        start,
+        end: Math.max(start + 1, end),
+        height: Math.max(1, end - start),
+      };
     },
     posAtViewportY(viewportY) {
       const rect = view.scrollDOM.getBoundingClientRect();

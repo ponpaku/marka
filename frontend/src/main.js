@@ -28,6 +28,7 @@ import {
   findParentListItem,
   findPreviousOrderedNumberAtIndent,
   getTableCellRanges,
+  isCoalescibleNativeEditType,
   isEmptyTableRow,
   resolveTableTabTarget,
   shouldCoalesceNativeEdit,
@@ -265,9 +266,14 @@ function loadExportModalModule() {
 }
 
 const editor = createEditorAdapter(editorHost, {
-  onUpdate(update) {
+  onUpdate({ update, inputType, snapshot, isProgrammaticDocChange }) {
     updateEditorPlaceholderState();
     updateEditorFooter();
+    if (update.docChanged && !isProgrammaticDocChange) {
+      const resolvedInputType = resolveNativeInputType(inputType);
+      handleNativeInputChange({ inputType: resolvedInputType, snapshot });
+      return;
+    }
     if (!scrollSync) return;
     if (update.selectionSet && !update.docChanged) {
       scrollSync.setActivePane("editor");
@@ -289,6 +295,34 @@ let lastKnownSnapshot = null;
 let cleanValue = "";
 let nativeEditGroup = null;
 let pendingInputType = "unknown";
+
+function resolveNativeInputType(fallbackInputType = "unknown") {
+  if (typeof fallbackInputType === "string" && fallbackInputType.length > 0) {
+    if (
+      fallbackInputType !== "unknown" &&
+      fallbackInputType !== "insertText" &&
+      fallbackInputType !== "deleteContentBackward"
+    ) {
+      return fallbackInputType;
+    }
+  }
+  if (typeof pendingInputType === "string" && pendingInputType.length > 0 && pendingInputType !== "unknown") {
+    return pendingInputType;
+  }
+  if (typeof fallbackInputType === "string" && fallbackInputType.length > 0) {
+    return fallbackInputType;
+  }
+  return "unknown";
+}
+
+function setPendingInputType(inputType) {
+  pendingInputType = inputType;
+  queueMicrotask(() => {
+    if (pendingInputType === inputType) {
+      pendingInputType = "unknown";
+    }
+  });
+}
 
 function getDocumentProfile(text = editor.value) {
   return classifyDocumentSize(text, editor.getLineCount());
@@ -350,14 +384,15 @@ function commitProgrammaticEdit(beforeSnapshot) {
 }
 
 function handleNativeInputChange(e) {
-  const currentSnapshot = captureEditorSnapshot();
+  const currentSnapshot = e?.snapshot ?? captureEditorSnapshot();
   const documentProfile = getDocumentProfile(currentSnapshot.value);
+  const inputType =
+    typeof e?.inputType === "string" && e.inputType.length > 0
+      ? e.inputType
+      : pendingInputType;
+
   if (lastKnownSnapshot && currentSnapshot.value !== lastKnownSnapshot.value) {
     const now = Date.now();
-    const inputType =
-      typeof e?.inputType === "string" && e.inputType.length > 0
-        ? e.inputType
-        : pendingInputType;
     if (inputType === "historyUndo" || inputType === "historyRedo") {
       // Native history events are handled by beforeinput routing when possible.
       // Avoid treating them as normal edits and corrupting custom undo/redo stacks.
@@ -388,7 +423,11 @@ function handleNativeInputChange(e) {
   }
   pendingInputType = "unknown";
   lastKnownSnapshot = currentSnapshot;
-  schedulePreviewUpdate("input");
+  if (inputType === "unknown" || !isCoalescibleNativeEditType(inputType)) {
+    updatePreview();
+  } else {
+    schedulePreviewUpdate("input");
+  }
   markDirty();
 }
 
@@ -1760,7 +1799,7 @@ editor.addEventListener("keydown", (e) => {
 editor.addEventListener("beforeinput", (e) => {
   scrollSync?.setActivePane("editor");
   const inputType = typeof e?.inputType === "string" ? e.inputType : "unknown";
-  pendingInputType = inputType;
+  setPendingInputType(inputType);
   if (inputType !== "historyUndo" && inputType !== "historyRedo") return;
   if (!e.cancelable) return;
   e.preventDefault();
@@ -1772,9 +1811,9 @@ editor.addEventListener("beforeinput", (e) => {
   pendingInputType = "unknown";
 });
 
-editor.addEventListener("input", (e) => {
+editor.addEventListener("paste", () => {
   scrollSync?.setActivePane("editor");
-  handleNativeInputChange(e);
+  setPendingInputType("insertFromPaste");
 });
 
 // --- Scroll Sync ---
