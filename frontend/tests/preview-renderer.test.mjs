@@ -41,3 +41,34 @@ test("renderPreviewWithMap preserves source ordering in segments", () => {
   assert.ok(segments[0].to <= segments[1].from);
   assert.ok(segments[1].to <= segments[2].from);
 });
+
+test("renderPreviewWithMap creates line anchors for fenced code blocks", () => {
+  const markdown = [
+    "```js",
+    "const one = 1;",
+    "",
+    "const two = 2;",
+    "```",
+    "",
+  ].join("\n");
+
+  const { html, segments } = renderPreviewWithMap(markdown, null);
+
+  assert.match(html, /<span[^>]*data-sync-kind="code_line"[^>]*class="preview-code-line"/);
+  assert.equal(segments.filter((segment) => segment.kind === "code_line").length, 3);
+  assert.ok(!segments.some((segment) => segment.kind === "code"));
+});
+
+test("renderPreviewWithMap falls back to block anchors for large fenced blocks", () => {
+  const codeLines = Array.from({ length: 240 }, (_, index) => `line ${index + 1}`);
+  const markdown = ["```txt", ...codeLines, "```", ""].join("\n");
+
+  const { segments } = renderPreviewWithMap(markdown, null);
+  const codeLineSegments = segments.filter((segment) => segment.kind === "code_line");
+  const codeSegments = segments.filter((segment) => segment.kind === "code");
+
+  assert.equal(codeLineSegments.length, 0);
+  assert.equal(codeSegments.length, 1);
+  assert.equal(codeSegments[0].from, 0);
+  assert.equal(codeSegments[0].to, markdown.length);
+});

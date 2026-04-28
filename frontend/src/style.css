@@ -248,9 +248,7 @@ header {
     line-height: 1.6;
 }
 
-#editor .cm-content,
 #editor .cm-gutter {
-    padding-top: 20px;
     padding-bottom: 50vh;
 }
 
@@ -258,15 +256,20 @@ header {
     background: color-mix(in srgb, var(--bg-editor) 92%, var(--border-pane));
     border-right: 1px solid var(--border-pane);
     color: var(--fg-status);
-    font-size: 0.85rem;
+    font-size: var(--editor-font-size);
+    line-height: 1.6;
 }
 
 #editor .cm-lineNumbers .cm-gutterElement {
     padding: 0 10px 0 12px;
+    font-variant-numeric: tabular-nums;
+    opacity: 0.7;
 }
 
 #editor .cm-content {
     min-height: 100%;
+    padding-top: 20px;
+    padding-bottom: 50vh;
     padding-left: 20px;
     padding-right: 20px;
     caret-color: var(--fg-editor);
@@ -716,6 +719,8 @@ header {
 /* Markdown Styles */
 #preview-pane h1, #preview-pane h2, #preview-pane h3 { border-bottom: 1px solid var(--border-heading); padding-bottom: .3em; }
 #preview-pane code { background-color: var(--bg-code); padding: 0.2em 0.4em; border-radius: 3px; font-family: monospace; }
+#preview-pane pre code { background-color: transparent; padding: 0; border-radius: 0; display: block; }
+#preview-pane .preview-code-line { display: block; min-height: 1em; }
 #preview-pane pre { background-color: var(--bg-code); padding: 16px; overflow: auto; border-radius: 6px; }
 #preview-pane blockquote { border-left: 4px solid var(--border-blockquote); color: var(--fg-blockquote); padding-left: 1em; margin: 0; }
 #preview-pane ul, #preview-pane ol { padding-left: 2em; }

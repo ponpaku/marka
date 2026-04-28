@@ -11,10 +11,19 @@ import { readTextFile } from "@tauri-apps/plugin-fs";
 import { startWatching, stopWatching, suppressNextChange, clearSuppression, setExternalChangeHandler } from "./file-watcher.js";
 import { initSidebar, updateTOC, addToRecentFiles, refreshSidebarTranslations } from "./sidebar.js";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { queueDialog } from "./dialog-queue.js";
+import {
+  queueBlockingDialog,
+  queueDialog,
+  runDialogFlow,
+} from "./dialog-queue.js";
 import { createEditorAdapter } from "./editor-adapter.js";
 import { renderPreviewWithMap } from "./preview-renderer.js";
 import { createScrollSync } from "./scroll-sync.js";
+import {
+  shouldRunInteractiveOpenFlow,
+  shouldShowExternalConflictPrompt,
+  shouldShowRestorePrompt,
+} from "./dialog-flow-logic.js";
 import { FONT_SIZE_RANGE, loadSettings, normalizeSettings, saveSettings } from "./settings.js";
 import {
   classifyDocumentSize,
@@ -83,9 +92,15 @@ let fileOpenListenerReady = false;
 let fileOpenQueue = [];
 let fileOpenInFlight = null;
 let latestFileOpenRequestId = 0;
+let latestInteractiveOpenFlowId = 0;
 let activeFileSwitchCount = 0;
 let latestExternalChangeRequestId = 0;
-let externalChangeInFlight = Promise.resolve();
+let pendingExternalChangePath = null;
+let externalChangeInFlight = false;
+let activeExternalConflictPath = null;
+let pendingPreviewFrame = 0;
+let pendingPreviewState = null;
+let latestPreviewRequestId = 0;
 
 const canUseIdleCallback = typeof window.requestIdleCallback === "function";
 const cancelIdleCallbackCompat = (id) => {
@@ -200,6 +215,7 @@ async function drainPendingFileQueueFromBackend() {
       return;
     }
     if (!filePath) return;
+    latestInteractiveOpenFlowId += 1;
     fileOpenQueue.push(filePath);
   }
 }
@@ -243,6 +259,7 @@ function applySettings(nextSettings, { persist = true } = {}) {
   }
 
   requestAnimationFrame(() => {
+    scrollSync?.invalidatePreviewMeasurements();
     scrollSync?.scheduleFromActivePane();
   });
 }
@@ -461,12 +478,18 @@ function setCleanValue(value = editor.value) {
   cleanValue = value;
   state.dirty = false;
   updateTitle();
+  scheduleQueuedFileOpenResume();
 }
 
 function setUnknownDirtyValue() {
   cleanValue = null;
   state.dirty = true;
   updateTitle();
+}
+
+async function clearRestoredSnapshotIfNeeded() {
+  if (cleanValue !== null) return;
+  await clearSnapshot();
 }
 
 function describeError(err) {
@@ -514,6 +537,12 @@ function applyHtmlToPreview({ html, segments }, syncSource = "active") {
 }
 
 function cancelScheduledPreviewUpdate() {
+  latestPreviewRequestId += 1;
+  if (pendingPreviewFrame) {
+    cancelAnimationFrame(pendingPreviewFrame);
+    pendingPreviewFrame = 0;
+  }
+  pendingPreviewState = null;
   if (scheduledPreviewTimeout) {
     clearTimeout(scheduledPreviewTimeout);
     scheduledPreviewTimeout = 0;
@@ -523,6 +552,20 @@ function cancelScheduledPreviewUpdate() {
     scheduledPreviewIdle = 0;
   }
   scheduledPreviewState = null;
+}
+
+function scheduleDeferredPreviewRefresh(syncSource = "editor", reason = "deferred", shouldRun = null) {
+  cancelScheduledPreviewUpdate();
+  const previewRequestId = ++latestPreviewRequestId;
+  pendingPreviewState = { syncSource, shouldRun };
+  pendingPreviewFrame = requestAnimationFrame(() => {
+    pendingPreviewFrame = 0;
+    const deferredState = pendingPreviewState;
+    pendingPreviewState = null;
+    if (previewRequestId !== latestPreviewRequestId) return;
+    if (deferredState && typeof deferredState.shouldRun === "function" && !deferredState.shouldRun()) return;
+    performPreviewUpdate(syncSource, reason);
+  });
 }
 
 function performPreviewUpdate(syncSource = "editor", reason = "direct") {
@@ -546,6 +589,16 @@ function performPreviewUpdate(syncSource = "editor", reason = "direct") {
 }
 
 function flushScheduledPreviewUpdate(syncSource = null) {
+  if (pendingPreviewFrame && pendingPreviewState) {
+    const deferredState = pendingPreviewState;
+    const nextSyncSource = syncSource ?? deferredState.syncSource;
+    cancelScheduledPreviewUpdate();
+    if (typeof deferredState.shouldRun === "function" && !deferredState.shouldRun()) {
+      return;
+    }
+    performPreviewUpdate(nextSyncSource, "flush");
+    return;
+  }
   if (!scheduledPreviewState) return;
   const nextSyncSource = syncSource ?? scheduledPreviewState.syncSource;
   cancelScheduledPreviewUpdate();
@@ -583,6 +636,22 @@ function schedulePreviewUpdate(reason = "input") {
     }
     run();
   }, delayMs);
+}
+
+function maybeResumeQueuedFileOpens() {
+  if (!fileOpenListenerReady) return;
+  if (state.dirty) return;
+  if (fileOpenQueue.length === 0) return;
+  if (fileOpenInFlight) return;
+  if (activeFileSwitchCount > 0) return;
+  void processQueuedFileOpens();
+}
+
+function scheduleQueuedFileOpenResume() {
+  if (!fileOpenListenerReady || fileOpenQueue.length === 0) return;
+  queueMicrotask(() => {
+    maybeResumeQueuedFileOpens();
+  });
 }
 
 export async function updatePreview(syncSource = "editor") {
@@ -693,6 +762,7 @@ function applyTheme(theme) {
   themeToggle.textContent = theme === "dark" ? "\u2600" : "\u263D";
   localStorage.setItem("marka-theme", theme);
   requestAnimationFrame(() => {
+    scrollSync?.invalidatePreviewMeasurements();
     scrollSync?.scheduleFromActivePane();
   });
 }
@@ -1377,8 +1447,7 @@ function handleListIndent(e) {
   const newEnd = start === end
     ? newStart
     : Math.max(firstLineStart, end + (newBlock.length - block.length));
-  editor.selectionStart = newStart;
-  editor.selectionEnd = newEnd;
+  editor.setSelectionRange(newStart, newEnd);
 
   commitProgrammaticEdit(beforeSnapshot);
   return true;
@@ -1539,14 +1608,22 @@ function handleEnterKey(e) {
 
 // --- Shared: confirm before discarding unsaved changes ---
 // Returns true if safe to proceed (no unsaved changes, or user confirmed discard).
-async function confirmDiscard(action = "new") {
+async function confirmDiscard(action = "new", options = {}) {
   if (!state.dirty) return true;
-  return await queueDialog(() => ask(t(`${action}.confirmMessage`), {
+  const extraShouldRun = typeof options.shouldRun === "function"
+    ? options.shouldRun
+    : null;
+  return await queueBlockingDialog(() => ask(t(`${action}.confirmMessage`), {
     title: t("new.confirmTitle"),
     kind: "warning",
     okLabel: t(`${action}.ok`),
     cancelLabel: t("new.cancel"),
-  }));
+  }), {
+    flow: options.flow,
+    shouldRun: () => state.dirty && (!extraShouldRun || extraShouldRun()),
+    skippedValue: true,
+    reserveContinuationOnResolve: (result) => result === true,
+  });
 }
 
 // --- New File ---
@@ -1556,6 +1633,7 @@ async function handleNew() {
   editor.value = "";
   state.currentPath = null;
   state.lastSavedAt = null;
+  await clearRestoredSnapshotIfNeeded();
   updatePreview();
   resetEditorHistory();
   setCleanValue("");
@@ -1580,10 +1658,28 @@ function updateTitle() {
 
 async function handleOpen() {
   try {
-    const selectedPath = await pickOpenPath();
-    if (!selectedPath) return;
-    if (!await confirmDiscard("open")) return;
-    await openFileFromPath(selectedPath);
+    const flowId = ++latestInteractiveOpenFlowId;
+    await runDialogFlow(async (flow) => {
+      if (!await confirmDiscard("open", { flow })) return;
+      const selectedPath = await pickOpenPath({ flow });
+      if (!selectedPath) return;
+      if (!shouldRunInteractiveOpenFlow({
+        flowId,
+        latestInteractiveOpenFlowId,
+        activeFileSwitchCount,
+        queuedFileOpenCount: fileOpenQueue.length,
+      })) {
+        return;
+      }
+      await openFileFromPath(selectedPath);
+    }, {
+      shouldRun: () => shouldRunInteractiveOpenFlow({
+        flowId,
+        latestInteractiveOpenFlowId,
+        activeFileSwitchCount,
+        queuedFileOpenCount: fileOpenQueue.length,
+      }),
+    });
   } catch (err) {
     console.error("Open failed:", err);
     setStatus(t("status.fsError", describeError(err)));
@@ -1598,9 +1694,9 @@ async function handleSave() {
     flushScheduledPreviewUpdate("editor");
     suppressNextChange();
     await actionSave(state.currentPath, editor.value);
-    setCleanValue(editor.value);
     state.lastSavedAt = Date.now();
     await clearSnapshot();
+    setCleanValue(editor.value);
     setStatus(t("status.saved", state.currentPath.split(/[\\/]/).pop()));
   } catch (err) {
     console.error("Save failed:", err);
@@ -1623,13 +1719,13 @@ async function handleSaveAs() {
     }
     await actionSave(path, editor.value);
     state.currentPath = path;
-    setCleanValue(editor.value);
     state.lastSavedAt = Date.now();
     await clearSnapshot();
-    setStatus(t("status.saved", path.split(/[\\/]/).pop()));
     if (!wasWatchingSamePath) {
       await startWatching(path);
     }
+    setCleanValue(editor.value);
+    setStatus(t("status.saved", path.split(/[\\/]/).pop()));
   } catch (err) {
     console.error("Save As failed:", err);
     if (suppressedSamePathSave) {
@@ -1858,6 +1954,7 @@ let deferredMeasureFrame = 0;
 function scheduleDeferredSync(syncSource = "active") {
   if (!scrollSync) return;
   if (syncSource === "none") return;
+  scrollSync.invalidatePreviewMeasurements();
   if (syncSource === "editor" && isEditorAutoSyncSuppressed()) return;
   if (syncSource === "editor") {
     scrollSync.setActivePane("editor");
@@ -1969,17 +2066,25 @@ async function openFileFromPath(filePath) {
   const requestId = ++latestFileOpenRequestId;
   const previousPath = state.currentPath;
   latestExternalChangeRequestId += 1;
+  pendingExternalChangePath = null;
   activeFileSwitchCount += 1;
   try {
     await stopWatching();
     const text = await readDocumentText(filePath);
     if (requestId !== latestFileOpenRequestId) return false;
+    const shouldClearRestoredSnapshot = cleanValue === null;
     editor.value = text;
     state.currentPath = filePath;
     state.lastSavedAt = Date.now();
-    updatePreview();
     resetEditorHistory();
     setCleanValue(text);
+    scheduleDeferredPreviewRefresh("editor", "open", () => (
+      requestId === latestFileOpenRequestId &&
+      state.currentPath === filePath
+    ));
+    if (shouldClearRestoredSnapshot) {
+      await clearSnapshot();
+    }
     setStatus(t("status.opened", filePath.split(/[\\/]/).pop()));
     addToRecentFiles(filePath);
     await startWatching(filePath);
@@ -1994,6 +2099,7 @@ async function openFileFromPath(filePath) {
     return false;
   } finally {
     activeFileSwitchCount = Math.max(0, activeFileSwitchCount - 1);
+    maybeResumeQueuedFileOpens();
   }
 }
 
@@ -2037,8 +2143,9 @@ async function init() {
       await openFileFromPath(filePath);
     },
     setStatus: (msg) => setStatus(msg),
-    onFileDeleted: () => {
-      stopWatching();
+    onFileDeleted: async () => {
+      await clearRestoredSnapshotIfNeeded();
+      await stopWatching();
       editor.value = "";
       state.currentPath = null;
       resetEditorHistory();
@@ -2060,20 +2167,23 @@ async function init() {
   applyTheme(savedTheme);
 
   // External file change handler
-  setExternalChangeHandler((filePath) => {
-    const requestId = ++latestExternalChangeRequestId;
-    externalChangeInFlight = externalChangeInFlight
-      .catch(() => {})
-      .then(async () => {
-        if (requestId !== latestExternalChangeRequestId) return;
-        if (activeFileSwitchCount > 0) return;
-        if (filePath !== state.currentPath) return;
+  async function drainExternalChanges() {
+    if (externalChangeInFlight) return;
+    externalChangeInFlight = true;
+    try {
+      while (pendingExternalChangePath) {
+        const filePath = pendingExternalChangePath;
+        const requestId = latestExternalChangeRequestId;
+        pendingExternalChangePath = null;
+
+        if (activeFileSwitchCount > 0) continue;
+        if (filePath !== state.currentPath) continue;
 
         try {
           const text = await readTextFile(filePath);
-          if (requestId !== latestExternalChangeRequestId) return;
-          if (activeFileSwitchCount > 0) return;
-          if (filePath !== state.currentPath) return;
+          if (requestId !== latestExternalChangeRequestId) continue;
+          if (activeFileSwitchCount > 0) continue;
+          if (filePath !== state.currentPath) continue;
 
           if (!state.dirty) {
             editor.value = text;
@@ -2081,19 +2191,36 @@ async function init() {
             resetEditorHistory();
             setCleanValue(text);
             setStatus(t("status.reloaded"));
-            return;
+            continue;
           }
 
-          const reload = await queueDialog(() => ask(t("conflict.message"), {
-            title: t("conflict.title"),
-            kind: "warning",
-            okLabel: t("conflict.reload"),
-            cancelLabel: t("conflict.keep"),
-          }));
-          if (requestId !== latestExternalChangeRequestId) return;
-          if (activeFileSwitchCount > 0) return;
-          if (filePath !== state.currentPath) return;
-          if (!reload) return;
+          activeExternalConflictPath = filePath;
+          let reload = false;
+          try {
+            reload = await queueBlockingDialog(() => ask(t("conflict.message"), {
+              title: t("conflict.title"),
+              kind: "warning",
+              okLabel: t("conflict.reload"),
+              cancelLabel: t("conflict.keep"),
+            }), {
+              shouldRun: () => shouldShowExternalConflictPrompt({
+                requestId,
+                latestExternalChangeRequestId,
+                activeFileSwitchCount,
+                filePath,
+                currentPath: state.currentPath,
+                dirty: state.dirty,
+              }),
+              skippedValue: false,
+            });
+          } finally {
+            activeExternalConflictPath = null;
+          }
+
+          if (requestId !== latestExternalChangeRequestId) continue;
+          if (activeFileSwitchCount > 0) continue;
+          if (filePath !== state.currentPath) continue;
+          if (!reload) continue;
 
           editor.value = text;
           updatePreview();
@@ -2102,13 +2229,27 @@ async function init() {
           await clearSnapshot();
           setStatus(t("status.reloaded"));
         } catch (err) {
-          if (requestId !== latestExternalChangeRequestId) return;
+          if (requestId !== latestExternalChangeRequestId) continue;
           console.error("External change reload failed:", err);
         }
-      });
+      }
+    } finally {
+      externalChangeInFlight = false;
+      if (pendingExternalChangePath) {
+        void drainExternalChanges();
+      }
+    }
+  }
+
+  setExternalChangeHandler((filePath) => {
+    latestExternalChangeRequestId += 1;
+    pendingExternalChangePath = filePath;
+    if (activeExternalConflictPath === filePath) return;
+    void drainExternalChanges();
   });
 
   await listen("file-open", async (event) => {
+    latestInteractiveOpenFlowId += 1;
     fileOpenQueue.push(event.payload);
     if (!fileOpenListenerReady) return;
     await processQueuedFileOpens();
@@ -2127,13 +2268,17 @@ async function init() {
     return;
   }
   try {
-    const restored = await checkRestore();
+    const restored = await checkRestore({
+      shouldRun: () => shouldShowRestorePrompt({
+        queuedFileOpenCount: fileOpenQueue.length,
+      }),
+    });
     if (restored) {
       editor.value = restored.text;
       state.currentPath = restored.currentPath;
-      updatePreview();
       resetEditorHistory();
       setUnknownDirtyValue();
+      scheduleDeferredPreviewRefresh("editor", "restore", () => cleanValue === null);
       setStatus(t("status.restored"));
       if (restored.currentPath) await startWatching(restored.currentPath);
       fileOpenListenerReady = true;

@@ -7,7 +7,7 @@ import {
 import { appDataDir, join } from "@tauri-apps/api/path";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { t } from "./i18n.js";
-import { queueDialog } from "./dialog-queue.js";
+import { queueBlockingDialog } from "./dialog-queue.js";
 
 const AUTOSAVE_DIR = "autosave";
 const AUTOSAVE_FILE = "snapshot.md~";
@@ -71,7 +71,7 @@ export async function clearSnapshot() {
   }
 }
 
-export async function checkRestore() {
+export async function checkRestore(options = {}) {
   try {
     const dir = await ensureDir();
     const snapshotPath = await join(dir, AUTOSAVE_FILE);
@@ -91,7 +91,11 @@ export async function checkRestore() {
       // ignore meta parse errors
     }
 
-    const confirmed = await queueDialog(() => ask(
+    const shouldRun = typeof options.shouldRun === "function"
+      ? options.shouldRun
+      : null;
+
+    const confirmed = await queueBlockingDialog(() => ask(
       t("restore.message"),
       {
         title: t("restore.title"),
@@ -99,14 +103,21 @@ export async function checkRestore() {
         okLabel: t("restore.ok"),
         cancelLabel: t("restore.cancel"),
       },
-    ));
+    ), {
+      shouldRun: () => !shouldRun || shouldRun(),
+      skippedValue: null,
+    });
 
-    if (confirmed) {
+    if (confirmed === true) {
+      if (shouldRun && !shouldRun()) {
+        return null;
+      }
       return { text, currentPath: meta.currentPath || null };
-    } else {
-      await clearSnapshot();
-      return null;
     }
+    if (confirmed === false) {
+      await clearSnapshot();
+    }
+    return null;
   } catch (err) {
     console.error("Restore check failed:", err);
     return null;

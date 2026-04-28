@@ -3,7 +3,7 @@ import { readDir, rename, copyFile, remove, writeTextFile, exists } from "@tauri
 import { join, dirname } from "@tauri-apps/api/path";
 import { getVersion } from "@tauri-apps/api/app";
 import { t } from "./i18n.js";
-import { queueDialog } from "./dialog-queue.js";
+import { queueDialog, queuePicker } from "./dialog-queue.js";
 
 const RECENT_KEY = "marka-recent-files";
 const SIDEBAR_VISIBLE_KEY = "marka-sidebar-visible";
@@ -867,7 +867,7 @@ async function handleDeleteFile(filePath) {
     removeFromRecentFileOrFolder(filePath);
     showStatus(t("status.deleted", name));
     if (deps && deps.onFileDeleted && deps.getState && deps.getState().currentPath === filePath) {
-      deps.onFileDeleted();
+      await deps.onFileDeleted();
     }
     await refreshTreeForPath(filePath);
   } catch (err) {
@@ -913,7 +913,7 @@ async function handleDeleteFolder(folderPath) {
     const normFolder = normalizePath(folderPath);
     const currentPath = deps?.getState?.()?.currentPath;
     if (currentPath && normalizePath(currentPath).startsWith(normFolder + "/") && deps?.onFileDeleted) {
-      deps.onFileDeleted();
+      await deps.onFileDeleted();
     }
     await refreshTreeForPath(folderPath);
   } catch (err) {
@@ -1283,7 +1283,7 @@ function saveWorkspaceFolders(folders) {
 
 async function handleOpenWorkspace() {
   try {
-    const folder = await queueDialog(() => dialogOpen({ directory: true, multiple: false }));
+    const folder = await queuePicker(() => dialogOpen({ directory: true, multiple: false }));
     if (!folder) return;
     const folders = loadWorkspaceFolders();
     if (!folders.includes(folder)) {

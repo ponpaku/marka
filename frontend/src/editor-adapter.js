@@ -1,13 +1,27 @@
-import { Compartment, EditorState, Transaction } from "@codemirror/state";
+import { Annotation, Compartment, EditorState, Transaction } from "@codemirror/state";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
 import { markdown } from "@codemirror/lang-markdown";
 import { openSearchPanel, closeSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { getCodeMirrorPhrases } from "./i18n.js";
 
-const programmaticEditAnnotation = Transaction.defineAnnotation();
+const programmaticEditAnnotation = Annotation.define();
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
+}
+
+export function normalizeReplaceSelection(selection, nextDocLength, currentDocLength = nextDocLength) {
+  const fallbackHead = Math.min(currentDocLength, nextDocLength);
+  const head = selection?.head ?? selection?.anchor ?? fallbackHead;
+  const anchor = selection?.anchor ?? head;
+  return {
+    anchor: clamp(anchor, 0, nextDocLength),
+    head: clamp(head, 0, nextDocLength),
+  };
+}
+
+export function shouldPreserveScrollOnReplace(currentDocLength, nextDocLength) {
+  return currentDocLength > 0 && nextDocLength > 0;
 }
 
 function toScrollContainerY(view, coords) {
@@ -223,22 +237,22 @@ export function createEditorAdapter(host, { onUpdate } = {}) {
     replaceAll(text, { addToHistory = false, selection } = {}) {
       const nextText = typeof text === "string" ? text : "";
       const docLength = view.state.doc.length;
-      const head = selection?.head ?? selection?.anchor ?? Math.min(docLength, nextText.length);
-      const anchor = selection?.anchor ?? head;
-      const preserveScroll = view.scrollSnapshot();
+      const nextSelection = normalizeReplaceSelection(selection, nextText.length, docLength);
+      const shouldPreserveScroll = shouldPreserveScrollOnReplace(docLength, nextText.length);
+      const effects = shouldPreserveScroll ? view.scrollSnapshot() : [];
       view.dispatch({
         changes: { from: 0, to: docLength, insert: nextText },
-        selection: {
-          anchor: clamp(anchor, 0, nextText.length),
-          head: clamp(head, 0, nextText.length),
-        },
-        effects: preserveScroll,
+        selection: nextSelection,
+        effects,
         annotations: [
           Transaction.addToHistory.of(addToHistory),
           programmaticEditAnnotation.of(true),
         ],
         scrollIntoView: false,
       });
+      if (!shouldPreserveScroll) {
+        view.scrollDOM.scrollTop = 0;
+      }
     },
     posToY(pos, side = 1) {
       const safePos = clamp(pos, 0, view.state.doc.length);

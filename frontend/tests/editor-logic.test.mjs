@@ -12,6 +12,10 @@ import {
   shouldCoalesceNativeEdit,
   toggleListLinesAtIndent,
 } from "../src/editor-logic.js";
+import {
+  normalizeReplaceSelection,
+  shouldPreserveScrollOnReplace,
+} from "../src/editor-adapter.js";
 
 test("findListContext resolves <br> continuation list marker", () => {
   const value = "- parent\n    - child<br>\ncontinued";
@@ -119,4 +123,21 @@ test("toggleListLinesAtIndent affects only target nesting level", () => {
   const result = toggleListLinesAtIndent(["1. a", "    1. b", "2. c"], 0);
   assert.ok(result);
   assert.deepEqual(result.lines, ["- a", "    1. b", "- c"]);
+});
+
+test("normalizeReplaceSelection clamps stale positions into the next document", () => {
+  assert.deepEqual(
+    normalizeReplaceSelection({ anchor: 3338, head: 3338 }, 0, 3338),
+    { anchor: 0, head: 0 },
+  );
+  assert.deepEqual(
+    normalizeReplaceSelection(undefined, 4, 12),
+    { anchor: 4, head: 4 },
+  );
+});
+
+test("shouldPreserveScrollOnReplace disables scroll snapshots for empty documents", () => {
+  assert.equal(shouldPreserveScrollOnReplace(3338, 0), false);
+  assert.equal(shouldPreserveScrollOnReplace(0, 2586), false);
+  assert.equal(shouldPreserveScrollOnReplace(3338, 2586), true);
 });

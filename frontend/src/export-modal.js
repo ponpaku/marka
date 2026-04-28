@@ -3,7 +3,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
 import { t } from "./i18n.js";
 import { resolvePreviewImages } from "./image-resolver.js";
-import { queueDialog } from "./dialog-queue.js";
+import { queuePicker } from "./dialog-queue.js";
 
 // --- DOM refs ---
 const overlay = document.getElementById("export-modal");
@@ -298,7 +298,7 @@ function closeModal(result) {
 // --- PDF Export ---
 async function doExport() {
   const opts = getSettings();
-  const path = await queueDialog(() => save({
+  const path = await queuePicker(() => save({
     defaultPath: replaceExt(currentFilePath, "pdf"),
     filters: [{ name: t("filter.pdf"), extensions: ["pdf"] }],
   }));

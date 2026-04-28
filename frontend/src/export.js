@@ -23,7 +23,7 @@ async function ensureDocx() {
 import { writeFile, writeTextFile } from "@tauri-apps/plugin-fs";
 import { t } from "./i18n.js";
 import { resolveExportImages } from "./image-resolver.js";
-import { queueDialog } from "./dialog-queue.js";
+import { queuePicker } from "./dialog-queue.js";
 
 // --- Plain Text Export ---
 
@@ -362,7 +362,7 @@ function replaceExt(filePath, newExt) {
 }
 
 export async function exportDocx(md, currentPath) {
-  const path = await queueDialog(() => save({
+  const path = await queuePicker(() => save({
     defaultPath: replaceExt(currentPath, "docx"),
     filters: [{ name: t("filter.word"), extensions: ["docx"] }],
   }));
@@ -376,7 +376,7 @@ export async function exportDocx(md, currentPath) {
 }
 
 export async function exportHtml(md, currentPath) {
-  const path = await queueDialog(() => save({
+  const path = await queuePicker(() => save({
     defaultPath: replaceExt(currentPath, "html"),
     filters: [{ name: t("filter.html"), extensions: ["html"] }],
   }));
@@ -393,7 +393,7 @@ export async function exportHtml(md, currentPath) {
 }
 
 export async function exportTxt(md, currentPath) {
-  const path = await queueDialog(() => save({
+  const path = await queuePicker(() => save({
     defaultPath: replaceExt(currentPath, "txt"),
     filters: [{ name: t("filter.plainText"), extensions: ["txt"] }],
   }));

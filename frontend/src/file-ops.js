@@ -1,7 +1,7 @@
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { readTextFile, writeTextFile } from "@tauri-apps/plugin-fs";
 import { t } from "./i18n.js";
-import { queueDialog } from "./dialog-queue.js";
+import { queuePicker } from "./dialog-queue.js";
 
 function fileFilters() {
   return [
@@ -10,11 +10,11 @@ function fileFilters() {
   ];
 }
 
-export async function pickOpenPath() {
-  const selected = await queueDialog(() => open({
+export async function pickOpenPath(queueOptions = {}) {
+  const selected = await queuePicker(() => open({
     multiple: false,
     filters: fileFilters(),
-  }));
+  }), queueOptions);
   return selected || null;
 }
 
@@ -53,16 +53,16 @@ function suggestFilename(text) {
   return raw.replace(/[\\/:*?"<>|]/g, "").trim().slice(0, 80) || null;
 }
 
-export async function actionPickSaveAsPath(currentPath, text = "") {
+export async function actionPickSaveAsPath(currentPath, text = "", queueOptions = {}) {
   let defaultPath = currentPath || undefined;
   if (!currentPath && text) {
     const name = suggestFilename(text);
     if (name) defaultPath = `${name}.md`;
   }
-  const path = await queueDialog(() => save({
+  const path = await queuePicker(() => save({
     defaultPath,
     filters: fileFilters(),
-  }));
+  }), queueOptions);
   return path || null;
 }
 

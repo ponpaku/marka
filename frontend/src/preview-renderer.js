@@ -9,6 +9,13 @@ function escapeAttr(value) {
     .replace(/>/g, "&gt;");
 }
 
+function escapeHtml(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
 function injectAttrs(html, segment) {
   if (!segment) return html;
   const attrs =
@@ -53,7 +60,7 @@ function annotateTokens(tokens, segmentStore, baseOffset = 0) {
         token.__syncSegment = segmentStore.create("paragraph", from, to);
         break;
       case "code":
-        token.__syncSegment = segmentStore.create("code", from, to);
+        annotateCodeBlock(token, segmentStore, from, to);
         break;
       case "blockquote":
         token.__syncSegment = segmentStore.create("blockquote", from, to);
@@ -77,6 +84,57 @@ function annotateTokens(tokens, segmentStore, baseOffset = 0) {
     }
 
     cursor = to;
+  }
+}
+
+function isFenceLine(line) {
+  return /^ {0,3}(```+|~~~+)/.test(line);
+}
+
+const MAX_CODE_LINE_SYNC_SEGMENTS = 120;
+
+function annotateCodeBlock(token, segmentStore, from, to) {
+  const raw = token.raw || "";
+  const lines = raw.match(/[^\n]*\n|[^\n]+/g) || [];
+  if (lines.length < 3 || !isFenceLine(lines[0])) {
+    token.__syncSegment = segmentStore.create("code", from, to);
+    return;
+  }
+
+  let closingIndex = lines.length - 1;
+  while (closingIndex > 0 && lines[closingIndex].trim().length === 0) {
+    closingIndex--;
+  }
+  if (closingIndex <= 0 || !isFenceLine(lines[closingIndex])) {
+    token.__syncSegment = segmentStore.create("code", from, to);
+    return;
+  }
+
+  let cursor = from + lines[0].length;
+  const codeLines = lines.slice(1, closingIndex).map((line) => (
+    line.endsWith("\n") ? line.slice(0, -1) : line
+  ));
+  if (codeLines.length > MAX_CODE_LINE_SYNC_SEGMENTS) {
+    token.__syncSegment = segmentStore.create("code", from, to);
+    return;
+  }
+
+  token.__codeLines = codeLines;
+  token.__syncLines = [];
+  for (let index = 1; index < closingIndex; index++) {
+    const line = lines[index];
+    const lineFrom = cursor;
+    const lineTo = lineFrom + line.length;
+    const lineIndex = index - 1;
+    token.__syncLines.push({
+      lineIndex,
+      segment: segmentStore.create("code_line", lineFrom, lineTo),
+    });
+    cursor = lineTo;
+  }
+
+  if (token.__syncLines.length === 0) {
+    token.__syncSegment = segmentStore.create("code", from, to);
   }
 }
 
@@ -135,6 +193,29 @@ class SyncRenderer extends marked.Renderer {
   }
 
   code(token) {
+    if (
+      Array.isArray(token.__syncLines) &&
+      token.__syncLines.length > 0 &&
+      Array.isArray(token.__codeLines)
+    ) {
+      const language = typeof token.lang === "string" ? token.lang.trim().split(/\s+/, 1)[0] : "";
+      const classAttr = language ? ` class="language-${escapeAttr(language)}"` : "";
+      const anchorByLine = new Map(
+        token.__syncLines.map(({ lineIndex, segment }) => [lineIndex, segment]),
+      );
+      const body = token.__codeLines
+        .map((text, lineIndex) => {
+          const segment = anchorByLine.get(lineIndex);
+          if (segment) {
+            const content = text.length > 0 ? escapeHtml(text) : "&nbsp;";
+            return injectAttrs(`<span class="preview-code-line">${content}</span>`, segment);
+          }
+          const suffix = lineIndex < token.__codeLines.length - 1 ? "\n" : "";
+          return `${escapeHtml(text)}${suffix}`;
+        })
+        .join("");
+      return `<pre><code${classAttr}>${body}</code></pre>\n`;
+    }
     return injectAttrs(super.code(token), token.__syncSegment);
   }
 

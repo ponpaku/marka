@@ -147,6 +147,8 @@ export function createScrollSync({ editor, preview, getSegments }) {
   let activePane = "editor";
   let ignoredPane = null;
   let previewMap = buildPreviewMap(preview);
+  let previewMeasurements = [];
+  let previewMeasurementsDirty = true;
   let pendingEditorFrame = 0;
   let pendingPreviewFrame = 0;
   let pendingEditorMode = "scroll";
@@ -240,8 +242,66 @@ export function createScrollSync({ editor, preview, getSegments }) {
     clearIgnoredPane(nextPane);
   }
 
+  function invalidatePreviewMeasurements() {
+    previewMeasurementsDirty = true;
+  }
+
+  function ensurePreviewMeasurements() {
+    if (!previewMeasurementsDirty && previewMeasurements.length === previewMap.ordered.length) {
+      return;
+    }
+    previewMeasurements = previewMap.ordered.map((item) => measureElementWithin(preview, item.element));
+    previewMeasurementsDirty = false;
+  }
+
   function refreshPreviewMap() {
     previewMap = buildPreviewMap(preview);
+    invalidatePreviewMeasurements();
+  }
+
+  function getPreviewMeasurement(index) {
+    ensurePreviewMeasurements();
+    return previewMeasurements[index] || null;
+  }
+
+  function measurePreviewWindowCached(items, window) {
+    const first = items[window.startIndex];
+    const last = items[window.endIndex];
+    if (!first || !last) return null;
+    const firstMeasure = getPreviewMeasurement(window.startIndex);
+    const lastMeasure = getPreviewMeasurement(window.endIndex);
+    if (!firstMeasure || !lastMeasure) return null;
+    return {
+      top: firstMeasure.top,
+      bottom: lastMeasure.bottom,
+      height: Math.max(1, lastMeasure.bottom - firstMeasure.top),
+    };
+  }
+
+  function findPreviewIndexAtY(centerDocY) {
+    ensurePreviewMeasurements();
+    if (!previewMeasurements.length) return null;
+    let low = 0;
+    let high = previewMeasurements.length - 1;
+    let bestIndex = 0;
+
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2);
+      const measure = previewMeasurements[mid];
+      if (!measure) break;
+      if (centerDocY < measure.top) {
+        high = mid - 1;
+        continue;
+      }
+      if (centerDocY > measure.bottom) {
+        bestIndex = mid;
+        low = mid + 1;
+        continue;
+      }
+      return mid;
+    }
+
+    return bestIndex;
   }
 
   function syncEditorToPreview(mode = "scroll") {
@@ -264,7 +324,7 @@ export function createScrollSync({ editor, preview, getSegments }) {
     if (!segmentWindow || !previewWindow) return;
 
     const editorY = getEditorWindowY(editor, segments, segmentWindow);
-    const previewY = measurePreviewWindow(preview, previewMap.ordered, previewWindow);
+    const previewY = measurePreviewWindowCached(previewMap.ordered, previewWindow);
     if (!editorY || !previewY) return;
 
     const anchorDocY = editor.posToY(anchorPos, 1) ?? editorY.start;
@@ -286,25 +346,12 @@ export function createScrollSync({ editor, preview, getSegments }) {
     if (!segments.length || !previewMap.ordered.length) return;
 
     const centerDocY = preview.scrollTop + preview.clientHeight / 2;
-    let bestIndex = 0;
-    let bestMeasure = measureElementWithin(preview, previewMap.ordered[0].element);
-    for (let index = 0; index < previewMap.ordered.length; index++) {
-      const item = previewMap.ordered[index];
-      const measure = measureElementWithin(preview, item.element);
-      if (centerDocY >= measure.top && centerDocY <= measure.bottom) {
-        bestIndex = index;
-        bestMeasure = measure;
-        break;
-      }
-      if (measure.top <= centerDocY) {
-        bestIndex = index;
-        bestMeasure = measure;
-      }
-    }
+    const bestIndex = findPreviewIndexAtY(centerDocY);
+    if (bestIndex == null) return;
 
     const previewWindow = getTableWindow(previewMap.ordered, bestIndex);
     if (!previewWindow) return;
-    const windowMeasure = measurePreviewWindow(preview, previewMap.ordered, previewWindow);
+    const windowMeasure = measurePreviewWindowCached(previewMap.ordered, previewWindow);
     const segmentIndex = previewMap.indexById.get(previewMap.ordered[bestIndex]?.id);
     if (segmentIndex == null) return;
     const segmentWindow = getTableWindow(segments, segmentIndex);
@@ -350,6 +397,7 @@ export function createScrollSync({ editor, preview, getSegments }) {
       return ignoredPane === pane;
     },
     refreshPreviewMap,
+    invalidatePreviewMeasurements,
     scheduleFromEditor,
     scheduleFromPreview,
     scheduleFromActivePane,
